@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify and compare Full, Static, and MSP with matched thread budgets."""
+"""Verify and compare truss maintenance with matched thread budgets."""
 
 import argparse
 import fcntl
@@ -22,6 +22,7 @@ from revision_experiments import (
 DATASETS = ("amazon", "wikivote")
 THREADS = (1, 4, 8)
 METHODS = ("full", "static", "msp")
+PRUNED_ONLY = ("full-fused-pruned",)
 PILOT_BATCHES = 3
 
 
@@ -48,7 +49,7 @@ def prepare_cases(output, smoke):
 
 def verify_plan(output, plan):
     names = [f"{dataset}-t{threads}" for dataset in DATASETS for threads in THREADS]
-    if (list(plan["cases"]) != names or plan["methods"] != list(METHODS)
+    if (list(plan["cases"]) != names or tuple(plan["methods"]) not in (METHODS, PRUNED_ONLY)
             or plan["thread_budgets"] != list(THREADS)
             or len(set(plan["affinity"])) != max(THREADS)
             or plan["timing_replays"] < 1):
@@ -71,9 +72,9 @@ def verify_plan(output, plan):
     return binary
 
 
-def summarize(directory, case, replays):
+def summarize(directory, case, methods, replays):
     result = []
-    for method in METHODS:
+    for method in methods:
         trials, build, rss = [], [], []
         for trial in range(replays):
             tag = f"{method}.timing.{trial}"
@@ -91,29 +92,37 @@ def summarize(directory, case, replays):
             "pooled_p95_ms": latencies[math.ceil(len(latencies) * .95) - 1],
             "mean_build_s": mean(build), "peak_process_rss_mib": max(rss),
         })
-    for row in result:
-        row["latency_over_full"] = row["mean_ms_per_batch"] / result[0]["mean_ms_per_batch"]
+    if "full" in methods:
+        for row in result:
+            row["latency_over_full"] = row["mean_ms_per_batch"] / result[0]["mean_ms_per_batch"]
     return result
 
 
 def run_all(output, plan, binary, audit_only, runtime):
     replays = plan["timing_replays"]
+    methods = tuple(plan["methods"])
     status = {name: {"state": "pending"} for name in plan["cases"]}
     status_path = output / "status.json"
     rows = []
+    dataset_traces = {}
     for name, case in plan["cases"].items():
         directory = output / name
         try:
             if audit_only:
-                audit_paired_case(directory, case, METHODS, replays)
+                verified = audit_paired_case(directory, case, methods, replays)
                 print(f"VERIFIED {name}: {len(case['batch_operations'])} batches", flush=True)
             else:
                 status[name] = {"state": "running"}
                 write_json(status_path, status)
                 threads = str(case["threads"])
+                if methods == PRUNED_ONLY:
+                    os.sched_setaffinity(0, set(plan["affinity"][:case["threads"]]))
                 env = runtime | {"OMP_NUM_THREADS": threads, "OMP_THREAD_LIMIT": threads}
-                run_paired_case(directory, case, METHODS, replays, {"full": binary}, env)
-            rows.extend(summarize(directory, case, replays))
+                verified = run_paired_case(directory, case, methods, replays, {"full": binary}, env)
+            reference = dataset_traces.setdefault(case["dataset"], verified)
+            if verified != reference:
+                raise ValueError(f"{name}: mutations or live-edge counts disagree across thread budgets")
+            rows.extend(summarize(directory, case, methods, replays))
             status[name] = {"state": "verified"}
         except (OSError, KeyError, ValueError, RuntimeError) as error:
             status[name] = {"state": "failed", "error": str(error)}
@@ -134,16 +143,20 @@ def main():
     mode.add_argument("--smoke-only", action="store_true",
                       help=f"run only the first {PILOT_BATCHES} registered batches per configuration")
     mode.add_argument("--check-only", action="store_true", help="audit existing outputs and regenerate summary")
+    parser.add_argument("--fused-pruned", action="store_true",
+                        help="scale the final Fused-Pruned method on the registered workloads")
     parser.add_argument("--runs", type=int, help="fresh process timing replays (default 3; smoke 1)")
     parser.add_argument("--output", type=Path, help="run directory for compatible resumes and audit")
     args = parser.parse_args()
-    if args.check_only and args.runs is not None:
-        parser.error("--check-only reads the replay count from the saved protocol")
+    if args.check_only and (args.runs is not None or args.fused_pruned):
+        parser.error("--check-only reads the method and replay count from the saved protocol")
     runs = args.runs if args.runs is not None else (1 if args.smoke_only else 3)
     if runs < 1:
         parser.error("--runs must be positive")
 
-    name = "vldb2027-matched-threads-smoke" if args.smoke_only else "vldb2027-matched-threads"
+    name = "vldb2027-fused-pruned-threads" if args.fused_pruned else "vldb2027-matched-threads"
+    if args.smoke_only:
+        name += "-smoke"
     output = (args.output or ROOT / ".build" / name).resolve()
     runtime = {}
     if not args.check_only:
@@ -168,12 +181,16 @@ def main():
             identity["runtime_environment"] = recorded | omp
             plan = {
                 "machine": identity, "affinity": cpus, "thread_budgets": list(THREADS),
-                "methods": list(METHODS), "timing_replays": runs, "test_mode": args.smoke_only,
+                "methods": list(PRUNED_ONLY if args.fused_pruned else METHODS),
+                "timing_replays": runs, "test_mode": args.smoke_only,
                 "separate_timing_processes": True, "method_order": "rotate each timing replay",
                 "clock": LATENCY_CLOCK, "timer_scope": LATENCY_SCOPE,
                 "cases": prepare_cases(output, args.smoke_only),
                 "runner_sha256": digest(Path(__file__)),
             }
+            if args.fused_pruned:
+                plan["affinity_policy"] = "first N CPUs of the reserved mask for N threads"
+                plan["replay_driver_sha256"] = digest(ROOT / "scripts/experiment_replays.py")
             saved = load_json(path) if path.exists() else None
             if saved and plan != {key: value for key, value in saved.items() if key != "binary_sha256"}:
                 raise ValueError("run protocol changed; choose a new --output")

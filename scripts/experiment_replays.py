@@ -8,7 +8,10 @@ from compare_star_resident import audit_replay, run_logged
 from revision_experiments import load_json, write_json
 
 
-BATCH_ABLATIONS = {"full": "full", "full-certified": "certified", "full-fused": "fused"}
+BATCH_ABLATIONS = {
+    "full": "full", "full-certified": "certified", "full-fused": "fused",
+    "full-fused-pruned": "fused-pruned",
+}
 
 
 def run_replay(directory, case, method, tag, binaries, env, *, extra_flags=()):
@@ -42,7 +45,8 @@ def check_verified_traces(directory, verified, expected_traces):
     if len(sizes) != 1:
         raise ValueError(f"{directory}: batch-end edge counts disagree")
     if "full" in verified:
-        for method in ("static-net", "full-certified", "full-fused", "star-resident", "luo-edge"):
+        for method in ("static-net", "full-certified", "full-fused", "full-fused-pruned",
+                       "star-resident", "luo-edge"):
             if method in verified and verified["full"] != verified[method]:
                 raise ValueError(f"{directory}: Full and {method} disagree on net mutations")
     if "static" in verified and "msp" in verified and verified["static"] != verified["msp"]:

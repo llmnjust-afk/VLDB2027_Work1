@@ -97,3 +97,33 @@ optional MSP baseline uses an upstream version with a recorded local patch.
 `scripts/restore_measured_msp.sh` restores and verifies it into an empty
 destination. The corresponding source checksums and notices are under
 `provenance/`.
+
+## Matched controls and seed ablation
+
+With the two Stack Overflow inputs prepared above, the following commands compare Fused, Fused-Pruned, and four full-graph controls at the same checkpoints on one CPU. Each method gets an independent correctness replay and three fresh timing processes. A separate instrumented replay records stage costs for the six methods.
+
+```bash
+out=.build/matched-2014-current
+python3 -B scripts/run_main5_matched_static.py \
+  --prepared stackoverflow-2014-heldout-b1d .build/stackoverflow-2014-b1d 7 \
+  --prepared stackoverflow-2014-heldout-b14d .build/stackoverflow-2014-b14d 7 \
+  --runs 3 --output "$out"
+python3 -B scripts/run_main5_matched_static.py --check-only --output "$out"
+```
+
+The output includes `summary.csv`, `timing_replays.csv`, `pruning_profile.csv`, per-checkpoint CSVs, and the build and input digests in `protocol.json`. To include resident Star, Luo-Edge and MSP, use the pinned Star checkout above, run `bash scripts/restore_measured_msp.sh` once in a fresh clone, and add `--include-dynamic --include-msp` to the first Python command with a fresh output directory.
+
+The seed ablation compares old-triangle witnesses with endpoint seeding on the same ordered stream. For the WikiTalk case, place the [SNAP timestamp trace](https://snap.stanford.edu/data/wiki-talk-temporal.html) at `data/wiki-talk-temporal.txt.gz`, then run:
+
+```bash
+python3 -B scripts/prepare_wikitalk_replay.py
+python3 -B scripts/run_seed_ablation.py --cases wikitalk-2007-w7d-b1d \
+  --runs 3 --output .build/seed-wikitalk-current
+python3 -B scripts/run_seed_ablation.py --check-only --output .build/seed-wikitalk-current
+```
+
+For the 1-, 4-, and 8-thread comparison on the generated Amazon and WikiVote streams, restore MSP for the shared benchmark build, prepare the replay inputs as above, and run `python3 -B scripts/run_matched_threads.py --fused-pruned --runs 3`.
+
+## Tracing the reported numbers
+
+Commands in this repository build the current source. The separate manuscript evidence archive, `vldb2027-review-evidence.zip`, contains the measured source snapshots and per-checkpoint records. In the extracted archive, `table-map.csv` maps LaTeX table labels to runs, `table-runs.csv` identifies the input, verification record and source snapshot, and `replays.csv` identifies the raw timing files. Use the verification records for edge and label agreement, the timing records for headline latency, and the separate phase and scan profiles for mechanism costs. From the extracted archive root, `bash audit-core-tables.sh "$(mktemp -d)/tables"` regenerates and checks the core manuscript tables offline.

@@ -51,7 +51,53 @@ std::array<uint32_t, edges.size()> threshold_labels(Mask snapshot) {
   return labels;
 }
 
-void test_snapshots(bool fused, bool certified, bool pruned = false) {
+Mask triangle_closure(Mask graph, Mask seeds) {
+  Mask previous;
+  do {
+    previous = seeds;
+    for (Mask triangle : triangles)
+      if ((graph & triangle) == triangle && (triangle & seeds)) seeds |= triangle;
+  } while (seeds != previous);
+  return seeds;
+}
+
+void check_seed_sets(const DynGraph& graph, const BatchMaintainer& batch,
+                     Mask before, Mask after, bool endpoints) {
+  const Mask removed = before & ~after;
+  const Mask inserted = after & ~before;
+  Mask witness_seeds = inserted;
+  for (Mask triangle : triangles)
+    if ((before & triangle) == triangle && (removed & triangle))
+      witness_seeds |= triangle & after;
+
+  std::array<bool, vertex_count> touches_deletion{};
+  for (const auto& [u, v] : edges)
+    if (removed & edge_bit(u, v)) touches_deletion[u] = touches_deletion[v] = true;
+  Mask endpoint_seeds = inserted;
+  for (const auto& [u, v] : edges)
+    if (touches_deletion[u] || touches_deletion[v]) endpoint_seeds |= after & edge_bit(u, v);
+  assert((witness_seeds & endpoint_seeds) == witness_seeds);
+  const Mask witness_region = triangle_closure(after, witness_seeds);
+  const Mask endpoint_region = triangle_closure(after, endpoint_seeds);
+  assert((witness_region & endpoint_region) == witness_region);
+
+  Mask actual_region = 0;
+  for (uint32_t edge : batch.last_region()) {
+    assert(graph.alive(edge));
+    const Mask bit = edge_bit(graph.eu[edge], graph.ev[edge]);
+    assert(bit && !(actual_region & bit));
+    actual_region |= bit;
+  }
+  assert(actual_region == (endpoints ? endpoint_region : witness_region));
+  const Mask seeds = endpoints ? endpoint_seeds : witness_seeds;
+  uint64_t seed_count = 0;
+  for (const auto& [u, v] : edges)
+    if (seeds & edge_bit(u, v)) ++seed_count;
+  assert(seed_count == batch.stats.seeds);
+}
+
+void test_snapshots(bool fused, bool certified, bool pruned = false,
+                    bool endpoints = false) {
   std::vector<std::array<uint32_t, edges.size()>> truth;
   for (Mask mask = 0; mask < snapshot_count; ++mask) truth.push_back(threshold_labels(mask));
   std::vector<Op> ops;
@@ -68,6 +114,7 @@ void test_snapshots(bool fused, bool certified, bool pruned = false) {
       batch.fuse_closure_recount = fused;
       batch.certify_low_support = certified;
       batch.prune_below_four = pruned;
+      batch.final_endpoint_seeds = endpoints;
       batch.record_peel_scans = true;
       ops.clear();
       // Include a repeated update on (0,1), including canceling pairs.
@@ -87,10 +134,11 @@ void test_snapshots(bool fused, bool certified, bool pruned = false) {
       uint64_t region_size = batch.last_region().size();
       assert(batch.stats.peel_certified_edges + batch.stats.peel_scanned_edges == region_size);
       assert(batch.stats.evals == (fused || pruned ? 1 : 2) * region_size + batch.stats.peel_scanned_edges);
+      if (pruned) check_seed_sets(graph, batch, before, after, endpoints);
     }
   }
-  printf("Verified %u ordered snapshot pairs, fused=%d certified=%d pruned=%d\n",
-         snapshot_count * snapshot_count, fused, certified, pruned);
+  printf("Verified %u ordered snapshot pairs, fused=%d certified=%d pruned=%d endpoints=%d\n",
+         snapshot_count * snapshot_count, fused, certified, pruned, endpoints);
 }
 
 void test_parallel(bool fused, bool certified, bool pruned = false) {
@@ -144,6 +192,37 @@ void test_residual_pruning() {
   for (uint32_t edge : batch.last_region()) assert(batch.tau[edge] == 3);
 }
 
+void test_parallel_endpoint_deletions() {
+  constexpr Mask clique = edge_bit(0, 1) | edge_bit(0, 2) | edge_bit(0, 3) |
+                         edge_bit(1, 2) | edge_bit(1, 3) | edge_bit(2, 3);
+  constexpr Mask leaf = edge_bit(0, 4) | edge_bit(1, 4);
+  constexpr Mask remaining_triangle = edge_bit(1, 2) | edge_bit(1, 3) | edge_bit(2, 3);
+  constexpr uint32_t groups = 11'000;
+  DynGraph graph;
+  graph.set_vertices(groups * vertex_count);
+  graph.reserve_edges(groups * 8);
+  graph.init_hash(groups * 8);
+  std::vector<Op> ops;
+  for (uint32_t offset = 0; offset < groups * vertex_count; offset += vertex_count) {
+    for (const auto& [u, v] : edges)
+      if (edge_bit(u, v) & (clique | leaf)) graph.add_edge(offset + u, offset + v);
+    ops.push_back({1, offset, offset + 1});
+    ops.push_back({1, offset, offset + 2});
+  }
+  BatchMaintainer batch(graph, 4);
+  batch.prune_below_four = true;
+  batch.final_endpoint_seeds = true;
+  batch.apply_batch(ops);
+  assert(graph.m == 6 * groups && batch.stats.seeds == graph.m);
+  assert(batch.last_region().size() == graph.m && batch.stats.parallel_jobs > 0);
+  for (uint32_t edge : batch.last_region()) {
+    Mask bit = edge_bit(graph.eu[edge] % vertex_count, graph.ev[edge] % vertex_count);
+    assert(batch.tau[edge] == ((bit & remaining_triangle) ? 3 : 2));
+  }
+  printf("Verified %llu endpoint-seeded labels on T=4 after overlapping deletions\n",
+         static_cast<unsigned long long>(graph.m));
+}
+
 int main() {
   for (bool fused : {false, true})
     for (bool certified : {false, true}) {
@@ -151,6 +230,8 @@ int main() {
       test_parallel(fused, certified);
     }
   test_snapshots(false, false, true);
+  test_snapshots(false, false, true, true);
   test_parallel(false, false, true);
   test_residual_pruning();
+  test_parallel_endpoint_deletions();
 }

@@ -1,6 +1,7 @@
 #pragma once
 #include "batch_updates.h"
 #include "replay.h"
+#include "truss_peeling.h"
 #include <condition_variable>
 #include <functional>
 #include <memory>
@@ -44,6 +45,7 @@ public:
   std::vector<uint32_t> tau;
   BatchStats stats;
   bool ablate_allseeds = false;
+  bool final_endpoint_seeds = false;
   bool certify_low_support = false;
   bool fuse_closure_recount = false;
   bool prune_below_four = false;
@@ -61,11 +63,12 @@ public:
 
   const std::vector<uint32_t>& last_region() const { return region; }
 
-  void apply_batch(const std::vector<Op>& raw, BatchPhaseTimes* phases = nullptr) {
+  void apply_batch(const std::vector<Op>& raw, BatchPhaseTimes* phases = nullptr,
+                   double* seed_s = nullptr) {
     PhaseClock clock(phases != nullptr);
     const auto updates = coalesce_batch_updates(g, raw);
     if (phases) phases->coalesce_s = clock.lap();
-    apply_delta(updates.deletes, updates.inserts, phases);
+    apply_delta(updates.deletes, updates.inserts, phases, seed_s);
   }
 
   BatchRoute apply_adaptive(const std::vector<Op>& raw, double& kernel_s) {
@@ -114,6 +117,8 @@ private:
   std::vector<StampSet> stamps;
   std::vector<std::vector<uint32_t>> local;
   std::vector<uint32_t> region;
+  std::vector<uint32_t> deletion_endpoints;
+  std::vector<uint32_t> inserted_edges;
   std::vector<uint64_t> region_degrees;
   std::vector<uint32_t> support;
   std::vector<uint8_t> alive;
@@ -227,52 +232,80 @@ private:
       out.push_back(edge);
   }
 
+  void collect_deletion_endpoints(const std::vector<uint32_t>& deletes) {
+    deletion_endpoints.clear();
+    auto& seen = stamps[0];
+    seen.next_epoch();
+    for (uint32_t edge : deletes)
+      for (uint32_t vertex : {g.eu[edge], g.ev[edge]}) {
+        if (seen.test(vertex)) continue;
+        seen.mark(vertex, 0);
+        deletion_endpoints.push_back(vertex);
+      }
+  }
+
   void apply_delta(const std::vector<uint32_t>& deletes,
                    const std::vector<uint64_t>& inserts,
-                   BatchPhaseTimes* phases = nullptr) {
+                   BatchPhaseTimes* phases = nullptr, double* seed_s = nullptr) {
     PhaseClock clock(phases != nullptr);
+    PhaseClock seed_clock(seed_s != nullptr);
     stats.deleted += deletes.size();
     stats.inserted += inserts.size();
     for (auto& edges : local) edges.clear();
 
-    // Deletion witnesses must be collected on the pre-update graph.
-    run_jobs(deletes.size(), [&](uint32_t tid, uint64_t i) {
-      uint32_t edge = deletes[i];
-      uint32_t u = g.eu[edge], v = g.ev[edge];
-      g.common_neighbors(u, v, stamps[tid], [&](uint32_t, uint32_t e1, uint32_t e2) {
-        mark_once(e1, local[tid]);
-        mark_once(e2, local[tid]);
+    if (final_endpoint_seeds) {
+      collect_deletion_endpoints(deletes);
+    } else {
+      // Exact deletion witnesses are found on the pre-update graph.
+      run_jobs(deletes.size(), [&](uint32_t tid, uint64_t i) {
+        uint32_t edge = deletes[i];
+        uint32_t u = g.eu[edge], v = g.ev[edge];
+        g.common_neighbors(u, v, stamps[tid], [&](uint32_t, uint32_t e1, uint32_t e2) {
+          mark_once(e1, local[tid]);
+          mark_once(e2, local[tid]);
+        });
+        if (ablate_allseeds) {
+          for (const auto& ref : g.adj[u]) mark_once(ref.eid, local[tid]);
+          for (const auto& ref : g.adj[v]) mark_once(ref.eid, local[tid]);
+        }
       });
-      if (ablate_allseeds) {
-        for (const auto& ref : g.adj[u]) mark_once(ref.eid, local[tid]);
-        for (const auto& ref : g.adj[v]) mark_once(ref.eid, local[tid]);
-      }
-    });
+    }
     if (phases) phases->witness_s = clock.lap();
 
     region.clear();
     for (auto& edges : local)
       for (uint32_t edge : edges) marked[edge].store(0, std::memory_order_relaxed);
+    if (seed_s) *seed_s = seed_clock.lap();
+
     apply_batch_deletions(g, deletes, [&](uint32_t edge) { tau[edge] = 0; });
+    if (seed_s) seed_clock.lap();
     // Filter before adding edges because the graph reuses deleted edge IDs.
     for (auto& edges : local)
       for (uint32_t edge : edges)
         if (g.alive(edge)) region.push_back(edge);
-    apply_batch_insertions(g, inserts, [&](uint32_t edge) { region.push_back(edge); });
+    if (seed_s) *seed_s += seed_clock.lap();
+
+    inserted_edges.clear();
+    apply_batch_insertions(g, inserts, [&](uint32_t edge) { inserted_edges.push_back(edge); });
     ensure_capacity();
+    if (seed_s) seed_clock.lap();
+    region.insert(region.end(), inserted_edges.begin(), inserted_edges.end());
+    for (uint32_t edge : region) marked[edge].store(1, std::memory_order_relaxed);
+    if (final_endpoint_seeds) {
+      // Each surviving mate of a destroyed triangle touches a deleted
+      // endpoint. Scanning final adjacency safely covers these witnesses.
+      for (uint32_t vertex : deletion_endpoints)
+        for (const auto& ref : g.adj[vertex]) mark_once(ref.eid, region);
+    }
+    if (seed_s) *seed_s += seed_clock.lap();
     if (phases) phases->apply_s = clock.lap();
     if (region.empty()) return;
 
     stats.seeds += region.size();
-    for (uint32_t edge : region) marked[edge].store(1, std::memory_order_relaxed);
     expand_region();
     if (phases) phases->closure_s = clock.lap();
     peel_region(phases);
     for (uint32_t edge : region) marked[edge].store(0, std::memory_order_relaxed);
-  }
-
-  static uint64_t pack_mates(uint32_t first, uint32_t second) {
-    return (uint64_t(std::min(first, second)) << 32) | std::max(first, second);
   }
 
   // Specialize away census work in the standard expansion used by Full.
@@ -293,7 +326,7 @@ private:
           triangle.mate1 = mate1;
           triangle.mate2 = mate2;
         }
-        if constexpr (Prune) signature ^= pack_mates(mate1, mate2);
+        if constexpr (Prune) signature ^= truss_peeling::pack_mates(mate1, mate2);
       });
       // This scan runs once for each closure edge on the immutable final
       // graph, so its count matches a separate support recount on that graph.
@@ -395,23 +428,7 @@ private:
     low_support_edges.clear();
     for (uint32_t edge : region)
       if (support[edge] == 1) low_support_edges.push_back(edge);
-
-    // Live supports and XOR signatures describe the same residual triangles.
-    // A support-one edge exposes its last two mates without an intersection.
-    for (size_t i = 0; i < low_support_edges.size(); ++i) {
-      const uint32_t edge = low_support_edges[i];
-      alive[edge] = 0;
-      tau[edge] = 3;  // All queued edges had positive support in the final graph.
-      if (support[edge] == 0) continue;
-      const uint64_t signature = triangle_xor[edge];
-      const uint32_t mate1 = uint32_t(signature >> 32), mate2 = uint32_t(signature);
-      const auto remove_triangle = [&](uint32_t mate, uint32_t other) {
-        triangle_xor[mate] ^= pack_mates(edge, other);
-        if (--support[mate] == 1) low_support_edges.push_back(mate);
-      };
-      remove_triangle(mate1, mate2);
-      remove_triangle(mate2, mate1);
-    }
+    truss_peeling::prune_to_four_truss(support, triangle_xor, alive, tau, low_support_edges);
   }
 
   void peel_region(BatchPhaseTimes* phases) {
@@ -451,21 +468,7 @@ private:
           stats.peel_scan_degree_sum += uint64_t(g.adj[g.eu[edge]].size()) + g.adj[g.ev[edge]].size();
     }
 
-    for (uint32_t level = 0; level <= max_support; ++level) {
-      for (size_t i = 0; i < buckets[level].size(); ++i) {
-        uint32_t edge = buckets[level][i];
-        if (!alive[edge] || support[edge] != level) continue;
-        tau[edge] = level + 2;
-        alive[edge] = 0;
-        g.common_neighbors(g.eu[edge], g.ev[edge], stamps[0],
-                           [&](uint32_t, uint32_t e1, uint32_t e2) {
-          if (!alive[e1] || !alive[e2]) return;
-          for (uint32_t mate : {e1, e2})
-            if (support[mate] > level)
-              buckets[--support[mate]].push_back(mate);
-        });
-      }
-    }
+    truss_peeling::peel_buckets(g, stamps[0], buckets, support, alive, tau);
     // Every triangle touching the closed region is internal, so this sweep
     // has no external removals to schedule as virtual events.
     if (phases) phases->peel_s = clock.lap();

@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Generate compact TikZ plots from the formal matched-static replays."""
+
+import argparse
+from csv import DictReader
+from hashlib import sha256
+from itertools import accumulate
+import json
+from math import isclose, isfinite, log2
+from pathlib import Path
+from statistics import mean
+
+
+ROOT = Path(__file__).resolve().parents[1]
+RESULTS = ROOT / ".build/vldb2027-main5-matched-static"
+FIGURES = ROOT / "paper/figures"
+
+WORKLOADS = {
+    "stackoverflow-b1d": "SO 112d daily",
+    "stackoverflow-b14d": "SO 112d / 14d",
+    "stackoverflow-2014-heldout-b1d": "SO 2014 daily",
+    "stackoverflow-2014-heldout-b14d": "SO 2014 / 14d",
+    "amazon": "Amazon",
+    "askubuntu-365d": "AskU 365d",
+}
+
+REGIONAL = "full-fused-pruned"
+CUMULATIVE_CASE = "stackoverflow-2014-heldout-b1d"
+COLORS = {"matchedStatic": "4B4B4B", "matchedMsp": "A84B80", "matchedStar": "0072B2",
+          "matchedLuo": "B54700", "matchedRegional": "007C5C"}
+BASELINES = {
+    "static-pruned": ("Static-Pruned", "matchedStatic", "open-square"),
+    "static-net-pruned": ("Static-Net-Pruned", "matchedStatic", "square"),
+    "msp": ("MSP", "matchedMsp", "circle"),
+    "star-resident": ("Star", "matchedStar", "triangle"),
+    "luo-edge": ("Luo-Edge", "matchedLuo", "diamond"),
+}
+SERIES = {
+    REGIONAL: ("Fused-Pruned", "matchedRegional,semithick"),
+    "static-pruned": ("Static-Pruned", "black!53,dash pattern=on 2.6pt off 1.5pt"),
+    "static-net-pruned": ("Static-Net-Pruned", "matchedStatic,densely dotted"),
+    "luo-edge": ("Luo-Edge", "matchedLuo,dash pattern=on 4pt off 1.5pt on 1pt off 1.5pt"),
+}
+
+
+def read_csv(path):
+    with path.open(newline="") as stream:
+        return list(DictReader(stream))
+
+
+def read_summary(results, protocol):
+    cases = {case["dataset"]: len(case["batch_operations"]) for case in protocol["cases"]}
+    if (protocol["smoke_only"] or protocol["threads"] != 1 or protocol["timing_replays"] != 3
+            or set(cases) != set(WORKLOADS)):
+        raise ValueError(f"{results}: expected the six complete single-threaded experiments")
+    rows = read_csv(results / "summary.csv")
+    summaries = {(row["dataset"], row["method"]): row for row in rows}
+    keys = {(dataset, method) for dataset in WORKLOADS for method in (*BASELINES, *SERIES)}
+    if len(rows) != len(summaries) or not keys.issubset(summaries):
+        raise ValueError(f"{results}: missing or duplicate method summaries")
+    for dataset, method in keys:
+        row = summaries[dataset, method]
+        if (row["status"] != "verified" or int(row["batches"]) != cases[dataset]
+                or int(row["verified_batches"]) != cases[dataset] or int(row["timing_replays"]) != 3):
+            raise ValueError(f"{dataset}/{method}: incomplete replay")
+    return summaries
+
+
+def cumulative(results, protocol, summaries):
+    directory = results / CUMULATIVE_CASE
+    completion = json.loads((directory / "complete.json").read_text())
+    case, = (case for case in protocol["cases"] if case["dataset"] == CUMULATIVE_CASE)
+    runs = protocol["timing_replays"]
+    if (completion["dataset"] != case["dataset"] or completion["timing_replays"] != runs
+            or completion["methods"] != protocol["methods"]):
+        raise ValueError(f"{directory}: completion record differs from the protocol")
+
+    elapsed = {}
+    checkpoints = [(str(index), str(ops)) for index, ops in enumerate(case["batch_operations"], 1)]
+    for method in SERIES:
+        traces = []
+        for trial in range(runs):
+            prefix = f"{method}.timing.{trial}"
+            batches = directory / f"{prefix}.batches.csv"
+            info = directory / f"{prefix}.runs.csv"
+            for path in (batches, info):
+                if sha256(path.read_bytes()).hexdigest() != completion["files"][path.name]:
+                    raise ValueError(f"{path}: digest differs from the completion record")
+            rows = read_csv(batches)
+            if [(row["batch"], row["raw_ops"]) for row in rows] != checkpoints:
+                raise ValueError(f"{batches}: incomplete or misaligned checkpoints")
+            run, = read_csv(info)
+            startup = float(run["build_s"])
+            batch_times = [float(row["elapsed_us"]) / 1e6 for row in rows]
+            if any(not isfinite(value) or value < 0 for value in (startup, *batch_times)):
+                raise ValueError(f"{directory}/{prefix}: invalid timing")
+            prefixes = list(accumulate(batch_times, initial=startup))
+            traces.append(prefixes)
+        values = [mean(prefix) for prefix in zip(*traces, strict=True)]
+        reported = float(summaries[CUMULATIVE_CASE, method]["mean_build_plus_maintenance_s"])
+        if not isclose(values[-1], reported):
+            raise ValueError(f"{directory}/{method}: cumulative time disagrees with the summary")
+        elapsed[method] = values
+    return elapsed
+
+
+def begin(options):
+    return [r"% Generated by scripts/plot_main5_matched.py from the formal matched replay.",
+            r"\begingroup",
+            *(rf"\definecolor{{{name}}}{{HTML}}{{{color}}}" for name, color in COLORS.items()),
+            rf"\begin{{tikzpicture}}[{options},font=\scriptsize]"]
+
+
+def finish(path, lines):
+    path.write_text("\n".join([*lines, r"\end{tikzpicture}", r"\endgroup", ""]))
+
+
+def marker(x, y, color, shape):
+    coordinate = f"({x:.4f},{y:.4f})"
+    if shape == "open-square":
+        return rf"\draw[{color},fill=white,line width=.55pt] {coordinate} ++(-1.55pt,-1.55pt) rectangle +(3.1pt,3.1pt);"
+    path = {
+        "square": r"++(-1.6pt,-1.6pt) rectangle +(3.2pt,3.2pt)",
+        "circle": r"circle[radius=1.6pt]",
+        "triangle": r"++(0pt,2.0pt) -- +(1.9pt,-3.3pt) -- +(-1.9pt,-3.3pt) -- cycle",
+        "diamond": r"++(0pt,2.0pt) -- +(1.9pt,-2.0pt) -- +(0pt,-4.0pt) -- +(-1.9pt,-2.0pt) -- cycle",
+    }
+    return rf"\fill[{color}] {coordinate} {path[shape]};"
+
+
+def speedup_plot(path, summaries, *, workloads=WORKLOADS):
+    lines = begin("x=0.66cm,y=0.36cm")
+    lines.append(r"\draw[black!55] (-4.35,0.45)--(4.15,0.45);")
+    for tick, label in ((-4, "1/16"), (-2, "1/4"), (0, "1"), (2, "4"), (4, "16")):
+        lines.append(rf"\draw[black!55] ({tick},0.45)--({tick},0.19) node[below,inner sep=1.3pt] {{{label}}};")
+    height = len(workloads)
+    lines.append(rf"\draw[black!60,densely dashed] (0,0.49)--(0,{height + .5});")
+    for pos, (dataset, label) in enumerate(workloads.items()):
+        y = height - pos
+        baseline = float(summaries[dataset, REGIONAL]["mean_ms_per_batch"])
+        lines.extend([rf"\node[anchor=east,inner sep=1.2pt] at (-4.42,{y}) {{{label}}};",
+                      rf"\draw[black!13] (-4.35,{y})--(4.15,{y});"])
+        for offset, (name, (_, color, shape)) in zip((.30, -.30, .18, -.11, -.28), BASELINES.items(), strict=True):
+            ratio = float(summaries[dataset, name]["mean_ms_per_batch"]) / baseline
+            effect = log2(ratio)
+            if not -4.35 < effect < 4.15:
+                raise ValueError(f"{dataset}/{name}: ratio falls outside the chart scale")
+            lines.append(marker(effect, y + offset, color, shape))
+    legend_y = height + 1.03
+    for x, (label, color, shape) in zip((-7.3, -4.42, -.56, .75, 2.08), BASELINES.values(), strict=True):
+        lines.extend([marker(x, legend_y, color, shape),
+                      rf"\node[anchor=west,inner sep=2.2pt] at ({x:.2f},{legend_y:.2f}) {{{label}}};"])
+    lines.append(r"\node[anchor=north,inner sep=0.8pt] at (-0.1,-0.66) {Baseline mean / Fused-Pruned mean};")
+    finish(path, lines)
+
+
+def cumulative_plot(path, elapsed):
+    length = len(elapsed[REGIONAL]) - 1
+    if length != 168 or max(values[-1] for values in elapsed.values()) >= 11:
+        raise ValueError("expected 168 observed daily checkpoints and totals below 11 s")
+    lines = begin("x=0.375mm,y=1.52mm")
+    lines.extend([r"\draw[black!60] (0,10.8)--(0,0)--(168,0);",
+                  r"\node[rotate=90] at (-22,5.4) {Time incl. setup (s)};",
+                  r"\node[anchor=north,inner sep=0.8pt] at (84,-2.3) {Checkpoints replayed};"])
+    for tick in (0, 42, 84, 126, 168):
+        lines.append(rf"\draw[black!55] ({tick},0)--({tick},-0.4) node[below,inner sep=1pt] {{{tick}}};")
+    for tick in (0, 2, 4, 6, 8, 10):
+        if tick:
+            lines.append(rf"\draw[black!15] (0,{tick})--(168,{tick});")
+        lines.append(rf"\draw[black!55] (0,{tick})--(-2,{tick}) node[left,inner sep=1.3pt] {{{tick}}};")
+    positions = ((12, 13.0), (99, 13.0), (12, 11.45), (99, 11.45))
+    for (method, (label, style)), (x, y) in zip(SERIES.items(), positions, strict=True):
+        coordinates = [f"({index},{value:.5f})" for index, value in enumerate(elapsed[method])]
+        lines.extend([rf"\draw[{style}] plot coordinates {{",
+                      *(" ".join(coordinates[i:i + 8]) for i in range(0, len(coordinates), 8)),
+                      "};",
+                      rf"\draw[{style}] ({x},{y})--({x+9},{y});",
+                      rf"\node[anchor=west,inner sep=0.9pt] at ({x+11},{y}) {{{label}}};"])
+    finish(path, lines)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--results", type=Path, default=RESULTS, help="formal replay directory")
+    parser.add_argument("--output", type=Path, default=FIGURES, help="directory for generated TikZ figures")
+    args = parser.parse_args()
+    protocol = json.loads((args.results / "protocol.json").read_text())
+    summaries = read_summary(args.results, protocol)
+    prefixes = cumulative(args.results, protocol, summaries)
+    args.output.mkdir(parents=True, exist_ok=True)
+    speedup_plot(args.output / "main5-matched-speedup.tex", summaries)
+    cumulative_plot(args.output / "main5-matched-cumulative.tex", prefixes)
+
+
+if __name__ == "__main__":
+    main()

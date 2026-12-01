@@ -72,6 +72,14 @@ static bool is_online_adaptive(const std::string& ablate) {
   return ablate == "adaptive-recent" || ablate == "adaptive-cost" || is_pruned_online_adaptive(ablate);
 }
 
+static bool is_static_pruned(const std::string& method) {
+  return method == "static-pruned" || method == "static-net-pruned";
+}
+
+static bool is_static_method(const std::string& method) {
+  return method == "static" || method == "static-net" || is_static_pruned(method);
+}
+
 static const char* batch_route_name(BatchRoute route, bool pruned = false) {
   if (route == BatchRoute::Static) return "static";
   return pruned ? "fused-pruned" : "fused";
@@ -83,7 +91,7 @@ static bool run_replay(DynGraph& graph, const std::vector<std::vector<Op>>& stre
                        std::ostream* batch_output, std::ostream* phase_output,
                        std::ostream* peel_scan_output, std::ostream* route_output,
                        std::ostream* online_route_output, uint32_t online_probe_interval,
-                       const std::string& labels_out) {
+                       const std::string& labels_out, std::ostream* seed_output) {
   std::unique_ptr<ReplayOracle> oracle;
   if (!timing_only) oracle = std::make_unique<ReplayOracle>(graph);
 
@@ -96,9 +104,10 @@ static bool run_replay(DynGraph& graph, const std::vector<std::vector<Op>>& stre
   if (method == "batch") {
     batch = std::make_unique<BatchMaintainer>(graph, threads);
     batch->ablate_allseeds = ablate == "allseeds";
+    batch->final_endpoint_seeds = ablate == "fused-pruned-endpoints";
     batch->certify_low_support = ablate == "certified";
     batch->fuse_closure_recount = ablate == "fused";
-    batch->prune_below_four = ablate == "fused-pruned" || pruned_online;
+    batch->prune_below_four = ablate == "fused-pruned" || batch->final_endpoint_seeds || pruned_online;
     batch->record_peel_scans = peel_scan_output != nullptr;
     if (is_online_adaptive(ablate)) {
       const bool use_work = ablate == "adaptive-cost" || ablate == "adaptive-pruned-cost";
@@ -116,6 +125,8 @@ static bool run_replay(DynGraph& graph, const std::vector<std::vector<Op>>& stre
   latencies.reserve(stream.size());
   bool ok = true;
   const bool adaptive = ablate == "adaptive";
+  const bool static_net = method == "static-net" || method == "static-net-pruned";
+  const bool static_pruned = is_static_pruned(method);
   double verify_s = 0, maint_s = 0;
   uint64_t operations = 0, evals = 0, seeds = 0, rounds = 0, region = 0;
 
@@ -128,6 +139,7 @@ static bool run_replay(DynGraph& graph, const std::vector<std::vector<Op>>& stre
     OnlineRoute online_route{};
     double decision_s = 0, path_s = 0;
     double prep_s = 0, kernel_s = 0;
+    double seed_s = 0;
     if (batch) {
       batch->stats = {};
       if (online) {
@@ -140,7 +152,8 @@ static bool run_replay(DynGraph& graph, const std::vector<std::vector<Op>>& stre
         online->observe(online_route, batch->stats, path_s);
       } else if (adaptive) route = batch->apply_adaptive(ops, kernel_s);
       else if (ablate == "nomerge") batch->apply_batch_nomerge(ops);
-      else batch->apply_batch(ops, phase_output ? &phases : nullptr);
+      else batch->apply_batch(ops, phase_output ? &phases : nullptr,
+                              seed_output ? &seed_s : nullptr);
       measures = batch->stats;
     } else if (peredge) {
       peredge->stats = {};
@@ -151,8 +164,10 @@ static bool run_replay(DynGraph& graph, const std::vector<std::vector<Op>>& stre
       measures.evals = peredge->stats.evals;
       measures.region_max = peredge->stats.region_max;
     } else {
-      if (method == "static-net") {
+      PhaseClock update_clock(phase_output != nullptr);
+      if (static_net) {
         const auto updates = coalesce_batch_updates(graph, ops);
+        if (phase_output) phases.coalesce_s = update_clock.lap();
         apply_batch_deletions(graph, updates.deletes, [](uint32_t) {});
         apply_batch_insertions(graph, updates.inserts, [](uint32_t) {});
         measures.deleted = updates.deletes.size();
@@ -160,14 +175,32 @@ static bool run_replay(DynGraph& graph, const std::vector<std::vector<Op>>& stre
       } else {
         apply_ordered_updates(graph, ops, measures);
       }
+      if (phase_output) phases.apply_s = update_clock.lap();
       const auto kernel_start = now_s();
 #ifdef HAVE_MSP
       if (method == "msp") static_labels = msp_truss(graph, threads, prep_s, kernel_s);
       else
 #endif
       {
-        static_labels = static_truss(graph, threads).tau;
+        StaticTrussPhases static_phases;
+        StaticPeelScans static_scans;
+        auto* profile = phase_output ? &static_phases : nullptr;
+        auto* scans = peel_scan_output ? &static_scans : nullptr;
+        if (static_pruned)
+          static_labels = static_truss_pruned(graph, threads, profile, scans).tau;
+        else
+          static_labels = static_truss(graph, threads, nullptr, profile, scans).tau;
         kernel_s = now_s() - kernel_start;
+        if (profile) {
+          phases.recount_s = profile->recount_s;
+          phases.peel_s = profile->peel_s;
+        }
+        if (scans) {
+          measures.peel_certified_edges = scans->certified_edges;
+          measures.peel_scanned_edges = scans->scanned_edges;
+          measures.peel_scan_degree_sum = scans->scan_degree_sum;
+        }
+        if (profile || scans) measures.region_max = graph.m;
       }
       measures.peels = 1;
     }
@@ -209,6 +242,9 @@ static bool run_replay(DynGraph& graph, const std::vector<std::vector<Op>>& stre
                         << measures.peel_certified_edges << ',' << measures.peel_scanned_edges << ','
                         << measures.peel_scan_degree_sum << '\n';
     }
+    if (seed_output)
+      *seed_output << run_id << ',' << i + 1 << ',' << measures.seeds << ','
+                   << measures.region_max << ',' << seed_s * 1e6 << '\n';
     if (route_output)
       *route_output << run_id << ',' << i + 1 << ',' << batch_route_name(route) << '\n';
     if (online_route_output)
@@ -224,7 +260,10 @@ static bool run_replay(DynGraph& graph, const std::vector<std::vector<Op>>& stre
   }
   if (ok && !g_graph_out.empty()) save_graph_edgelist(graph, g_graph_out);
   if (ok && !labels_out.empty()) {
-    if (!batch && !peredge && stream.empty()) static_labels = static_truss(graph).tau;
+    if (!batch && !peredge && stream.empty()) {
+      static_labels = static_pruned ? static_truss_pruned(graph, threads).tau
+                                    : static_truss(graph).tau;
+    }
     write_labels(graph, tau, labels_out);
   }
   const uint32_t first_size = stream.empty() ? 0 : static_cast<uint32_t>(stream.front().size());
@@ -338,16 +377,20 @@ int main(int argc, char** argv) try {
             "--graph-out GO --stream-out SO\n"
             "  static --graph G --threads T [--stream S]\n"
             "  static-net --graph G --threads T --stream S\n"
+            "  static-pruned --graph G --threads T [--stream S]\n"
+            "  static-net-pruned --graph G --threads T --stream S\n"
             "  msp --graph G --threads T --stream S (MSP-enabled build)\n"
             "  peredge --graph G --stream S [--check-every K] [--dataset NAME]\n"
             "  batch --graph G --stream S --threads T [--check-every K]"
-            " [--ablate full|nomerge|allseeds|certified|fused|fused-pruned|adaptive|adaptive-recent|adaptive-cost"
+            " [--ablate full|nomerge|allseeds|certified|fused|fused-pruned|fused-pruned-endpoints"
+            "|adaptive|adaptive-recent|adaptive-cost"
             "|adaptive-pruned-recent|adaptive-pruned-cost]"
             " [--runs R]"
             " [--dataset NAME]\n"
             "  replay options: --batch-csv FILE --labels-out FILE --timing-only\n"
-            "  profile Full, Certified, Fused or Fused-Pruned with --timing-only --phase-csv FILE\n"
-            "  count Full, Certified, Fused or Fused-Pruned peel scans with --peel-scan-csv FILE\n"
+            "  profile whole-graph static, Full, Certified, Fused or Fused-Pruned replays\n"
+            "     with --timing-only --phase-csv FILE or count scans with --peel-scan-csv FILE\n"
+            "  profile Fused-Pruned seed variants with --timing-only --seed-csv FILE\n"
             "  record Adaptive routes with --route-csv FILE\n"
             "  online Adaptive variants: --online-probe-interval N (default 8) --online-route-csv FILE\n");
     return 1;
@@ -356,11 +399,15 @@ int main(int argc, char** argv) try {
   std::string cmd = a[0];
   g_dataset = arg_s(a, "--dataset", "NA");
   const std::string ablate = cmd == "batch" ? arg_s(a, "--ablate", "full") : "-";
+  const std::string stream_path = arg_s(a, "--stream", "");
   const bool adaptive = cmd == "batch" && ablate == "adaptive";
   const bool online_adaptive = cmd == "batch" && is_online_adaptive(ablate);
-  const bool can_profile = cmd == "batch" &&
-                           (ablate == "full" || ablate == "certified" ||
-                            ablate == "fused" || ablate == "fused-pruned");
+  const bool can_profile_seeds = cmd == "batch" &&
+                                 (ablate == "fused-pruned" || ablate == "fused-pruned-endpoints");
+  const bool can_profile_batch = cmd == "batch" &&
+                                 (ablate == "full" || ablate == "certified" ||
+                                  ablate == "fused" || can_profile_seeds);
+  const bool can_profile = can_profile_batch || (is_static_method(cmd) && !stream_path.empty());
   const auto phase_option = std::find(a.begin(), a.end(), "--phase-csv");
   const bool timing_only = std::find(a.begin(), a.end(), "--timing-only") != a.end();
   const auto phase_path = arg_s(a, "--phase-csv", "");
@@ -368,7 +415,7 @@ int main(int argc, char** argv) try {
     if (phase_path.empty() || phase_path.rfind("--", 0) == 0)
       throw std::runtime_error("--phase-csv requires a file path");
     if (!can_profile || !timing_only)
-      throw std::runtime_error("--phase-csv requires Full, Certified, Fused or Fused-Pruned with --timing-only");
+      throw std::runtime_error("--phase-csv requires a supported replay with --timing-only");
     for (const auto* flag : {"--batch-csv", "--labels-out", "--graph-out"})
       if (phase_path == arg_s(a, flag, ""))
         throw std::runtime_error("--phase-csv requires a separate output file");
@@ -379,10 +426,22 @@ int main(int argc, char** argv) try {
     if (peel_scan_path.empty() || peel_scan_path.rfind("--", 0) == 0)
       throw std::runtime_error("--peel-scan-csv requires a file path");
     if (!can_profile)
-      throw std::runtime_error("--peel-scan-csv requires Full, Certified, Fused or Fused-Pruned");
+      throw std::runtime_error("--peel-scan-csv requires a supported replay");
     for (const auto* flag : {"--batch-csv", "--labels-out", "--graph-out", "--phase-csv"})
       if (peel_scan_path == arg_s(a, flag, ""))
         throw std::runtime_error("--peel-scan-csv requires a separate output file");
+  }
+  const auto seed_option = std::find(a.begin(), a.end(), "--seed-csv");
+  const auto seed_path = arg_s(a, "--seed-csv", "");
+  if (seed_option != a.end()) {
+    if (seed_path.empty() || seed_path.rfind("--", 0) == 0)
+      throw std::runtime_error("--seed-csv requires a file path");
+    if (!can_profile_seeds || !timing_only)
+      throw std::runtime_error("--seed-csv requires a Fused-Pruned seed variant with --timing-only");
+    for (const auto* flag : {"--batch-csv", "--labels-out", "--graph-out", "--phase-csv",
+                             "--peel-scan-csv"})
+      if (seed_path == arg_s(a, flag, ""))
+        throw std::runtime_error("--seed-csv requires a separate output file");
   }
   const auto route_option = std::find(a.begin(), a.end(), "--route-csv");
   const auto route_path = arg_s(a, "--route-csv", "");
@@ -438,11 +497,11 @@ int main(int argc, char** argv) try {
     cmd_snap(a);
     return 0;
   }
-  const std::string stream_path = arg_s(a, "--stream", "");
-  if (cmd == "static" && stream_path.empty()) {
+  if ((cmd == "static" || cmd == "static-pruned") && stream_path.empty()) {
     DynGraph g = DynGraph::load(arg_s(a, "--graph", ""));
     double t0 = now_s();
-    StaticTruss s = static_truss(g, arg_u32(a, "--threads", 1));
+    const uint32_t threads = arg_u32(a, "--threads", 1);
+    StaticTruss s = cmd == "static-pruned" ? static_truss_pruned(g, threads) : static_truss(g, threads);
     double el = now_s() - t0;
     const std::string labels_out = arg_s(a, "--labels-out", "");
     if (!labels_out.empty()) write_labels(g, s.tau, labels_out);
@@ -453,15 +512,15 @@ int main(int argc, char** argv) try {
         sum += s.tau[e];
         if (s.tau[e] > mx) mx = s.tau[e];
       }
-    printf("static graph=%s n=%u m=%llu time_s=%.3f tau_sum=%llu tau_max=%u\n", g_dataset.c_str(),
+    printf("%s graph=%s n=%u m=%llu time_s=%.3f tau_sum=%llu tau_max=%u\n", cmd.c_str(), g_dataset.c_str(),
            g.n, (unsigned long long)g.m, el, (unsigned long long)sum, mx);
     return 0;
   }
-  if (cmd == "peredge" || cmd == "batch" || cmd == "static" || cmd == "static-net" || cmd == "msp") {
+  if (cmd == "peredge" || cmd == "batch" || is_static_method(cmd) || cmd == "msp") {
 #ifndef HAVE_MSP
     if (cmd == "msp") throw std::runtime_error("use the MSP-enabled binary for msp");
 #endif
-    if (cmd == "batch" && !can_profile && !adaptive && !online_adaptive &&
+    if (cmd == "batch" && !can_profile_batch && !adaptive && !online_adaptive &&
         ablate != "nomerge" && ablate != "allseeds")
       throw std::runtime_error("unknown ablation: " + ablate);
     const uint32_t runs = arg_u32(a, "--runs", 1);
@@ -489,6 +548,13 @@ int main(int argc, char** argv) try {
       peel_scan_csv.open(peel_scan_path);
       if (!peel_scan_csv) throw std::runtime_error("cannot write peel scan CSV: " + peel_scan_path);
       peel_scan_csv << "run,batch,region_edges,certified_edges,scanned_edges,scan_degree_sum\n";
+    }
+    std::ofstream seed_csv;
+    if (!seed_path.empty()) {
+      seed_csv.open(seed_path);
+      if (!seed_csv) throw std::runtime_error("cannot write seed CSV: " + seed_path);
+      seed_csv.precision(12);
+      seed_csv << "run,batch,seed_edges,region_edges,seed_us\n";
     }
     std::ofstream route_csv;
     if (!route_path.empty()) {
@@ -522,7 +588,8 @@ int main(int argc, char** argv) try {
                       peel_scan_csv.is_open() ? &peel_scan_csv : nullptr,
                       route_csv.is_open() ? &route_csv : nullptr,
                       online_route_csv.is_open() ? &online_route_csv : nullptr,
-                      online_probe_interval, labels_out))
+                      online_probe_interval, labels_out,
+                      seed_csv.is_open() ? &seed_csv : nullptr))
         return 2;
     }
     if (phase_csv.is_open()) {
@@ -532,6 +599,10 @@ int main(int argc, char** argv) try {
     if (peel_scan_csv.is_open()) {
       peel_scan_csv.close();
       if (!peel_scan_csv) throw std::runtime_error("failed writing peel scan CSV");
+    }
+    if (seed_csv.is_open()) {
+      seed_csv.close();
+      if (!seed_csv) throw std::runtime_error("failed writing seed CSV");
     }
     if (route_csv.is_open()) {
       route_csv.close();

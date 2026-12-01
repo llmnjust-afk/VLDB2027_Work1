@@ -21,17 +21,14 @@ CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.presentationml."
 for prefix, uri in NS.items():
     ET.register_namespace(prefix, uri)
 
-SIZE = (13 + 1 / 3, 7.5)
-INK = "172435"
-FRAME = "B0BCC9"
-PANEL = "F8FAFC"
-HEADER = "E8F0F8"
-SEED = "00588F"
-CLOSURE = "673887"
-DELETION = "A7431B"
-CONTEXT = "626E7B"
+# Diagram coordinates and type sizes are PostScript points at publication size.
+SIZE = (504, 201)
+INK = "242827"
+ACCENT = "236367"
+CONTEXT = "636965"
+RULE = "A5ABA9"
 WHITE = "FFFFFF"
-FONT = "Times New Roman"
+FONT = "Latin Modern Roman"
 
 
 def xml(parent, tag, **attrs):
@@ -42,8 +39,8 @@ def xml(parent, tag, **attrs):
     return ET.SubElement(parent, qualified, attrs)
 
 
-def emu(inches):
-    return str(round(914400 * inches))
+def emu(points):
+    return str(round(12700 * points))
 
 
 def document(node):
@@ -103,17 +100,23 @@ class Slide:
         transform(props, x, y, w, h, **orientation)
         return shape, props
 
-    def box(self, name, x, y, w, h, *, color=WHITE, border=FRAME, kind="roundRect"):
-        _, props = self.graphic(name, x, y, w, h)
-        geom = xml(props, "a:prstGeom", prst=kind)
-        adjustments = xml(geom, "a:avLst")
-        if kind == "roundRect":
-            xml(adjustments, "a:gd", name="adj", fmla="val 10500")
-        fill(props, color)
-        fill(xml(props, "a:ln", w="10000"), border)
+    def vertex(self, name, cx, cy, radius):
+        _, props = self.graphic(name, cx-radius, cy-radius, 2*radius, 2*radius)
+        xml(xml(props, "a:prstGeom", prst="ellipse"), "a:avLst")
+        fill(props, INK)
+        fill(xml(props, "a:ln"), None)
 
-    def text(self, label, x, y, w, h, *, size=12, color=INK, bold=False, align="ctr"):
-        shape, props = self.graphic(label, x, y, w, h, text_box=True)
+    def line(self, name, start, end, *, color=INK, width=.7):
+        x1, y1 = start
+        x2, y2 = end
+        _, props = self.graphic(name, min(x1,x2), min(y1,y2), abs(x2-x1), abs(y2-y1),
+                                kind="cxnSp", flipH=str(int(x2<x1)), flipV=str(int(y2<y1)))
+        xml(xml(props, "a:prstGeom", prst="line"), "a:avLst")
+        fill(xml(props, "a:ln", w=emu(width), cap="flat"), color)
+
+    def text(self, label, x, y, w, *, size=9, color=INK, bold=False, italic=False, align="l"):
+        h = 1.5*size
+        shape, props = self.graphic(label, x, y-h/2, w, h, text_box=True)
         xml(xml(props, "a:prstGeom", prst="rect"), "a:avLst")
         fill(props, None)
         fill(xml(props, "a:ln"), None)
@@ -123,251 +126,124 @@ class Slide:
         xml(body, "a:lstStyle")
         paragraph = xml(body, "a:p")
         xml(paragraph, "a:pPr", algn=align)
-        main, sep, tail = label.partition("S_D")
-        chunks = [(label, False)] if not sep else [
-            (main + "S", False), ("D", True), (tail, False)
-        ]
-        for content, subscript in chunks:
-            if not content:
-                continue
-            run = xml(paragraph, "a:r")
-            style = xml(run, "a:rPr", lang="en-US", sz=str(round(size * 100)),
-                        b="1" if bold else "0")
-            if subscript:
-                style.set("baseline", "-23000")
-            fill(style, color)
-            xml(style, "a:latin", typeface=FONT)
-            xml(run, "a:t").text = content
-
-    def line(self, name, start, end, *, color=INK, width=1.3, dashed=False, arrow=False,
-             elbow=False):
-        x1, y1 = start
-        x2, y2 = end
-        _, props = self.graphic(name, min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1),
-                                kind="cxnSp", flipH=str(int(x2 < x1)),
-                                flipV=str(int(y2 < y1)))
-        preset = "bentConnector3" if elbow else "line"
-        xml(xml(props, "a:prstGeom", prst=preset), "a:avLst")
-        stroke = xml(props, "a:ln", w=str(round(12700 * width)), cap="rnd")
-        fill(stroke, color)
-        if dashed:
-            xml(stroke, "a:prstDash", val="dash")
-        if arrow:
-            xml(stroke, "a:tailEnd", type="triangle", w="med", len="med")
-
-    def triangle(self, name, points, color):
-        x = min(v[0] for v in points)
-        y = min(v[1] for v in points)
-        w = max(v[0] for v in points) - x
-        h = max(v[1] for v in points) - y
-        _, props = self.graphic(name, x, y, w, h)
-        geometry = xml(props, "a:custGeom")
-        for list_name in ("avLst", "gdLst", "ahLst", "cxnLst"):
-            xml(geometry, f"a:{list_name}")
-        xml(geometry, "a:rect", l="l", t="t", r="r", b="b")
-        path = xml(xml(geometry, "a:pathLst"), "a:path", w=emu(w), h=emu(h), stroke="0")
-        for i, (vx, vy) in enumerate(points):
-            command = xml(path, "a:moveTo" if i == 0 else "a:lnTo")
-            xml(command, "a:pt", x=emu(vx - x), y=emu(vy - y))
-        xml(path, "a:close")
-        fill(props, color)
+        run = xml(paragraph, "a:r")
+        style = xml(run, "a:rPr", lang="en-US", sz=str(round(size*100)),
+                    b=str(int(bold)), i=str(int(italic)))
+        fill(style, color)
+        xml(style, "a:latin", typeface=FONT)
+        xml(run, "a:t").text = label
 
 
 TEX_GLYPHS = str.maketrans({
-    "{": r"\{", "}": r"\}", "−": r"\ensuremath{-}", "→": r"\ensuremath{\to}",
-    "′": r"\ensuremath{'}", "∪": r"\ensuremath{\cup}", "τ": r"\ensuremath{\tau}",
-    "≥": r"\ensuremath{\geq}", "_": r"\_",
+    "{": r"\{", "}": r"\}", "−": r"\ensuremath{-}", "′": r"\ensuremath{'}",
+    "∪": r"\ensuremath{\cup}", "τ": r"\ensuremath{\tau}", "—": "---",
 })
 
 
 class VectorSlide:
-    """Render the same layout to a cropped PDF page using TikZ primitives."""
+    """Export the native slide drawing primitives to PDF at the same scale."""
 
     def __init__(self):
         self.commands = []
-        self.colors = set()
 
-    def color(self, hex_value):
-        self.colors.add(hex_value)
-        return "hex" + hex_value
+    def vertex(self, _name, cx, cy, radius):
+        self.commands.append(rf"\fill[color=c{INK}] ({cx},{cy}) circle[radius={radius}bp];")
 
-    def box(self, name, x, y, w, h, *, color=WHITE, border=FRAME, kind="roundRect"):
-        stroke = self.color(border)
-        background = self.color(color)
-        options = f"draw={stroke},fill={background},line width=.65bp"
-        if kind == "ellipse":
-            self.commands.append(
-                rf"\path[{options}] ({x + w / 2},{y + h / 2}) ellipse ({w / 2} and {h / 2});")
-        else:
-            radius = 20 if name.endswith(" panel") else 3
-            self.commands.append(
-                rf"\path[{options},rounded corners={radius}bp] ({x},{y}) rectangle ({x+w},{y+h});")
+    def line(self, _name, start, end, *, color=INK, width=.7):
+        x1, y1 = start
+        x2, y2 = end
+        self.commands.append(rf"\draw[draw=c{color},line width={width}bp,line cap=butt] "
+                             rf"({x1},{y1}) -- ({x2},{y2});")
 
-    def text(self, label, x, y, w, h, *, size=12, color=INK, bold=False, align="ctr"):
+    def text(self, label, x, y, w, *, size=9, color=INK, bold=False, italic=False, align="l"):
         anchor = {"l": "west", "ctr": "center", "r": "east"}[align]
-        position = {"l": x, "ctr": x + w / 2, "r": x + w}[align]
-        weight = r"\bfseries" if bold else ""
-        caption = label.translate(TEX_GLYPHS).replace(r"S\_D", r"\ensuremath{S_D}")
-        self.commands.append(
-            rf"\node[inner sep=0pt,anchor={anchor},text={self.color(color)},"
-            rf"font=\fontsize{{{size}bp}}{{{size}bp}}\selectfont{weight}]"
-            rf" at ({position},{y+h/2}) {{{caption}}};")
-
-    def line(self, _name, start, end, *, color=INK, width=1.3, dashed=False, arrow=False,
-             elbow=False):
-        attrs = [f"draw={self.color(color)}", f"line width={width}bp", "line cap=round"]
-        if dashed:
-            attrs.append("dashed")
-        if arrow:
-            attrs.append("-{Stealth[length=5bp,width=4bp]}")
-        points = [start]
-        if elbow:
-            center = (start[0] + end[0]) / 2
-            points.extend(((center, start[1]), (center, end[1])))
-        points.append(end)
-        path = " -- ".join(f"({x},{y})" for x, y in points)
-        self.commands.append(rf"\draw[{','.join(attrs)}] {path};")
-
-    def triangle(self, _name, points, color):
-        path = " -- ".join(f"({x},{y})" for x, y in points)
-        self.commands.append(rf"\fill[{self.color(color)}] {path} -- cycle;")
+        position = {"l": x, "ctr": x+w/2, "r": x+w}[align]
+        font = r"\fontsize{%sbp}{%sbp}\selectfont" % (size, size)
+        if bold:
+            font += r"\bfseries"
+        if italic:
+            font += r"\itshape"
+        self.commands.append(rf"\node[inner sep=0pt,outer sep=0pt,anchor={anchor},"
+                             rf"text=c{color},font={font}] at ({position},{y}) "
+                             rf"{{\strut {label.translate(TEX_GLYPHS)}}};")
 
     def tex(self):
+        w, h = SIZE
         lines = [r"\documentclass{standalone}", r"\usepackage[T1]{fontenc}",
-                 r"\usepackage{tgtermes}", r"\usepackage{tikz}", r"\usetikzlibrary{arrows.meta}",
-                 *(rf"\definecolor{{hex{color}}}{{HTML}}{{{color}}}" for color in sorted(self.colors)),
-                 r"\begin{document}", r"\begin{tikzpicture}[x=1in,y=-1in]",
-                 # Retain the earlier paper figure's 907 bp by 447 bp crop.
-                 r"\path[use as bounding box] (26bp,-67bp) rectangle (933bp,-514bp);",
+                 r"\usepackage{lmodern,tikz}",
+                 *(rf"\definecolor{{c{c}}}{{HTML}}{{{c}}}" for c in (INK,ACCENT,CONTEXT,RULE,WHITE)),
+                 r"\begin{document}", r"\begin{tikzpicture}[x=1bp,y=-1bp]",
+                 rf"\path[use as bounding box] (0,0) rectangle ({w},{h});",
                  r"\begin{pgfinterruptboundingbox}", *self.commands, r"\end{pgfinterruptboundingbox}",
                  r"\end{tikzpicture}", r"\end{document}"]
-        return "\n".join(lines) + "\n"
+        return "\n".join(lines)+"\n"
 
 
-def graph(slide, x, *, after):
-    scale = 1.19 if after else .89
-    vertices = {name: (x + scale * dx, y) for name, dx, y in (
-        ("u", .73, 4.01), ("v", 2.13, 4.01), ("w", 1.52, 3.10),
-        ("x", .73, 3.10), ("y", 3.03, 3.58))}
-    example = "Batch-end" if after else "Old"
-    tri = "uwx" if after else "uvw"
-    slide.triangle(f"{example} triangle {tri}", [vertices[v] for v in tri],
-                   "E5F1F9" if after else "F8E9E2")
-    for edge in ("uw", "vw", "vy"):
-        color = CONTEXT if edge == "vy" else SEED
-        slide.line(f"{example} edge {edge}", vertices[edge[0]], vertices[edge[1]],
-                   color=color, width=1.35 if color == CONTEXT else 2.5)
-    if after:
-        slide.line("New edge wx", vertices["w"], vertices["x"], color=SEED, width=2.5)
-        slide.line("Reached edge ux", vertices["u"], vertices["x"], color=CLOSURE, width=4)
-        slide.line("Reached edge ux inset", vertices["u"], vertices["x"], color=PANEL, width=1)
-        slide.text("+", x + 1.05 * scale, 2.83, .22, .22, color=SEED, bold=True)
+def graph(slide, left, *, final):
+    """Same vertex positions in both snapshots; split strokes mark the closure edge."""
+    coordinates = {"x": (12,44), "w": (63,44), "u": (12,99),
+                   "v": (95,99), "y": (133,74)}
+    pos = {v: (left+x, y) for v,(x,y) in coordinates.items()}
+    state = "Final" if final else "Old"
+    def edge(pair, color, width):
+        slide.line(f"{state} edge {pair}", pos[pair[0]], pos[pair[1]], color=color, width=width)
+    edge("vy", CONTEXT, .8)
+    edge("uw", ACCENT, 1.8)
+    edge("vw", ACCENT, 1.8)
+    if final:
+        edge("wx", ACCENT, 1.8)
+        edge("ux", ACCENT, 2.6)
+        edge("ux", WHITE, .85)
+        slide.text("+wx", left+21, 37, 31, size=8.4, italic=True, align="ctr")
     else:
-        slide.line("Deleted edge uv", vertices["u"], vertices["v"],
-                   color=DELETION, width=2.3, dashed=True)
-        slide.line("Old edge ux", vertices["u"], vertices["x"], color=CONTEXT, width=1.35)
-        slide.text("−", x + 1.32 * scale, 4.11, .22, .22, color=DELETION, bold=True)
-    offsets = {"u": (-.26, .08), "v": (.04, .08), "w": (-.11, -.28),
-               "x": (-.28, -.22), "y": (.13, -.12)}
-    for vertex, (cx, cy) in vertices.items():
-        slide.box(f"{example} vertex {vertex}", cx - .054, cy - .054, .108, .108,
-                  border=INK, kind="ellipse")
-        dx, dy = offsets[vertex]
-        slide.text(vertex, cx + dx, cy + dy, .22, .22, size=14)
+        edge("ux", CONTEXT, .8)
+        edge("uv", INK, 1.0)
+        slide.line("Deleted edge mark", (left+52,102.3), (left+55,95.7), width=1.1)
+        slide.text("−uv", left+42, 109, 25, size=8.4, italic=True, align="ctr")
+    labels = {"x": (-10,-3), "w": (-4,-10), "u": (-10,4), "v": (-3,10), "y": (5,-3)}
+    for name,(cx,cy) in pos.items():
+        slide.vertex(f"{state} vertex {name}",cx,cy,2)
+        dx,dy = labels[name]
+        slide.text(name, cx+dx, cy+dy, 10, size=10, italic=True)
 
 
-def draw_framework(s, *, title=True):
-    if title:
-        s.text("Fused-Pruned batch maintenance", .40, .25, 12.5, .55,
-               size=27, bold=True, align="l")
-    s.box("Input strip", .40, .96, 12.53, .60, color=HEADER)
-    s.text("Ordered batch  b = (−uv, +wx)", .55, 1.06, 3.65, .37, size=17)
-    s.line("Ordered batch to reduction", (4.22, 1.25), (4.60, 1.25), arrow=True)
-    s.text("[S]  Reduce by last event", 4.68, 1.06, 3.96, .37, size=17)
-    s.line("Reduction to net sets", (8.66, 1.25), (9.04, 1.25), arrow=True)
-    s.text("Net sets  D = {uv}, I = {wx}", 9.08, 1.06, 3.69, .37, size=17)
+def draw_framework(s):
+    s.text("(a)  Old graph G", 4, 8, 142, bold=True, size=10.1)
+    s.text("(b)  Batch-end graph G′", 168, 8, 158, bold=True, size=10.1)
+    s.text("(c)  Labels on live edges", 345, 8, 155, bold=True, size=10.1)
+    graph(s, 6, final=False)
+    graph(s, 172, final=True)
+    s.text("Surviving mates of the deleted edge", 4, 126, 150, size=8.6)
+    s.text("S = {uw, vw}", 4, 141, 150, italic=True, size=10.2, color=ACCENT)
+    s.text("Seed set", 168, 126, 53, size=8.6)
+    s.text("S ∪ {wx}", 221, 126, 115, italic=True, size=9.7, color=ACCENT)
+    s.text("Closure", 168, 141, 53, size=8.6)
+    s.text("R = {uw, vw, wx, ux}", 221, 141, 115, italic=True, size=9.7, color=ACCENT)
 
-    old, new, output = .43, 4.01, 9.08
-    for x, width, heading in [(old, 3.33, "(a)  Old graph G"),
-                              (new, 4.80, "(b)  Batch-end graph G′"),
-                              (output, 3.85, "(c)  Exact batch-end labels")]:
-        s.box(heading + " panel", x, 1.79, width, 4.83, color=PANEL)
-        s.text(heading, x, 1.93, width, .34, size=18, bold=True)
-
-    s.text("[P]  Collect old triangle mates", old + .16, 2.36, 3.01, .27,
-           size=14, color=SEED, bold=True)
-    s.line("Old graph to batch-end graph", (3.76, 2.50), (4.01, 2.50), arrow=True)
-    s.text("[S]  Delete D  →  filter live mates  →  insert I", new + .10, 2.36, 4.60, .27,
-           size=14, bold=True)
-    graph(s, old, after=False)
-    graph(s, new, after=True)
-
-    s.text("Triangle uvw is destroyed", old + .16, 4.53, 3.01, .27,
-           color=DELETION, size=15)
-    s.box("Old triangle mates", old + .22, 4.98, 2.89, 1.10)
-    s.text("Old mates collected for uv", old + .22, 5.12, 2.89, .29, size=14)
-    s.text("{uw, vw}", old + .22, 5.49, 2.89, .34, color=SEED, size=16, bold=True)
-
-    for dx, heading, edges in [(0.22, "Surviving old mates", "S_D = {uw, vw}"),
-                               (2.60, "Net insertions", "I = {wx}")]:
-        s.box(heading, new + dx, 4.41, 1.98, .61)
-        s.text(heading, new + dx, 4.45, 1.98, .23, size=13)
-        s.text(edges, new + dx, 4.72, 1.98, .24, size=14, color=SEED, bold=True)
-    center = new + 2.40
-    junction = (center, 5.26)
-    s.line("Old-mate branch", (new + 1.21, 5.02), junction, color=SEED, width=1.1)
-    s.line("Net-insertion branch", (new + 3.59, 5.02), junction, color=SEED, width=1.1)
-    s.line("Join into seed set", junction, (center, 5.37), color=SEED, arrow=True)
-    s.box("Seed union", new + .82, 5.37, 3.16, .36, color=HEADER)
-    s.text("Seeds  S = S_D ∪ I", new + .82, 5.39, 3.16, .31, size=14,
-           color=SEED, bold=True)
-    s.line("Seeds to closure", (center, 5.73), (center, 5.85), arrow=True)
-    s.box("Fused closure and signature scan", new + .45, 5.85, 3.90, .64, color="F3EDF7")
-    s.text("[P]  Expand in G′ and count supports", new + .45, 5.89, 3.90, .24,
-           size=14, color=CLOSURE, bold=True)
-    s.text("XOR mate pairs while finding R = S ∪ {ux}", new + .45, 6.17, 3.90, .24,
-           size=13, color=CLOSURE)
-
-    s.text("For nonempty R", output + .20, 2.36, 3.45, .27, size=14)
-    s.box("Serial low-support queue", output + .19, 2.70, 3.47, .60)
-    s.line("Fused scan to low-support queue", (new + 4.35, 6.17), (output + .19, 3.00),
-           color=CLOSURE, arrow=True, dashed=True, elbow=True)
-    s.text("[S]  Queue for low support", output + .19, 2.76, 3.47, .24, size=15, bold=True)
-    s.text("Recover the last triangle by XOR", output + .19, 3.02, 3.47, .22, size=13)
-    s.line("Queue to bucket peel", (output + 1.925, 3.30), (output + 1.925, 3.45), arrow=True)
-    s.box("Serial bucket peel for surviving edges", output + .19, 3.45, 3.47, .62)
-    s.text("[S]  Bucket-peel survivors (τ ≥ 4)", output + .19, 3.50, 3.47, .26,
-           size=14, bold=True)
-    s.text("No survivors in this batch", output + .19, 3.80, 3.47, .20, size=12)
-    s.text("Exact labels in R", output + .20, 4.19, 3.45, .28, size=14,
-           color=SEED, bold=True)
-    for dx, y, edge, values in [(0.19, 4.53, "ux", "2 → 3"),
-                                (1.98, 4.53, "vw", "3 → 2"),
-                                (0.19, 5.05, "uw", "3 → 3"),
-                                (1.98, 5.05, "wx", "new → 3")]:
-        left = output + dx
-        s.box(f"Recomputed label for {edge}", left, y, 1.68, .44)
-        s.text(edge, left + .10, y + .065, .44, .31, size=14, bold=True, align="l")
-        s.text(values, left + .54, y + .065, 1.04, .31, size=14, align="r")
-    s.box("Reused edge label outside the region", output + .19, 5.77, 3.47, .60,
-          color="EFF2F5")
-    s.text("Reuse outside R", output + .30, 5.91, 1.62, .31,
-           size=14, color=CONTEXT, bold=True, align="l")
-    s.text("vy   2 → 2", output + 2.00, 5.91, 1.50, .31, size=14, align="r")
-
-    legend = [(.46, "Net deletion", DELETION, 2, True),
-              (2.53, "Seed edge", SEED, 2.4, False),
-              (4.39, "Reached by closure", CLOSURE, 4, False),
-              (6.87, "Outside R in G′", CONTEXT, 1.35, False)]
-    for x, label, hue, width, dash in legend:
-        s.line(label + " sample", (x, 6.97), (x + .36, 6.97),
-               color=hue, width=width, dashed=dash)
-        if hue == CLOSURE:
-            s.line("Closure sample inset", (x, 6.97), (x + .36, 6.97), color=WHITE, width=1)
-        s.text(label, x + .47, 6.83, 1.90, .27, size=12, align="l")
-    s.text("[P] Parallel-capable", 9.25, 6.83, 2.17, .27, size=12,
-           color=SEED, bold=True, align="l")
-    s.text("[S] Serial", 11.48, 6.83, 1.35, .27, size=12, bold=True, align="l")
+    # The count is obtained in the fused closure scan. Outside vy is never scanned.
+    columns = [(342,29), (373,51), (427,32), (464,36)]
+    for (x,w),heading in zip(columns, ("Edge", "Support in R", "Old τ", "New τ")):
+        s.text(heading, x, 33, w, size=8.5, align="ctr")
+    def rule(name, y, color=RULE):
+        s.line(name, (346,y), (500,y), width=.55, color=color)
+    rule("Header rule", 41, INK)
+    data = [("uw","1","3","3"), ("vw","0","3","2"),
+            ("wx","1","—","3"), ("ux","1","2","3"), ("vy","—","2","2")]
+    for y,row in zip((51,65,79,93,113), data):
+        outside = row[0] == "vy"
+        for j,((x,w),value) in enumerate(zip(columns,row)):
+            s.text(value, x, y, w, size=9.5, align="ctr", italic=(j==0),
+                   color=CONTEXT if outside else (ACCENT if j==0 else INK))
+    rule("Separate unchanged outside label", 102)
+    s.text("Reuse the label of vy outside R.", 346, 126, 154, size=8.6)
+    s.text("The bucket residual is empty.", 346, 141, 154, size=8.6)
+    s.line("Execution divider", (4,159), (500,159), width=.48, color=RULE)
+    s.text("Parallel-capable", 4, 172, 75, size=8.8, bold=True)
+    s.text("Collect old mates. In G′, discover R, count support and build XOR signatures in one pass.",
+           86, 172, 414, size=8.8)
+    s.text("Serial work", 4, 189, 75, size=8.8, bold=True)
+    s.text("Reduce the batch and apply net edits. Label low-support edges, then bucket-peel any residual.",
+           86, 189, 414, size=8.8)
 
 
 def make_slide():
@@ -389,8 +265,8 @@ def presentation_parts():
     xml(xml(presentation, "p:sldMasterIdLst"), "p:sldMasterId",
         id="2147483648", **{r_id: "rId1"})
     xml(xml(presentation, "p:sldIdLst"), "p:sldId", id="256", **{r_id: "rId2"})
-    xml(presentation, "p:sldSz", cx=emu(SIZE[0]), cy=emu(SIZE[1]), type="screen16x9")
-    xml(presentation, "p:notesSz", cx=emu(7.5), cy=emu(10))
+    xml(presentation, "p:sldSz", cx=emu(SIZE[0]), cy=emu(SIZE[1]), type="custom")
+    xml(presentation, "p:notesSz", cx=emu(540), cy=emu(720))
 
     master = xml(None, "p:sldMaster")
     shape_tree(xml(master, "p:cSld", name="Figure 2"))
@@ -408,9 +284,9 @@ def presentation_parts():
     theme = xml(None, "a:theme", name="Trussness framework")
     elements = xml(theme, "a:themeElements")
     scheme = xml(elements, "a:clrScheme", name="Framework")
-    palette = dict(dk1=INK, lt1=WHITE, dk2=CONTEXT, lt2=PANEL,
-                   accent1=SEED, accent2=CLOSURE, accent3=DELETION, accent4=FRAME,
-                   accent5=CONTEXT, accent6=HEADER, hlink=SEED, folHlink=CLOSURE)
+    palette = dict(dk1=INK, lt1=WHITE, dk2=CONTEXT, lt2="F1F3F2",
+                   accent1=ACCENT, accent2=CONTEXT, accent3=RULE, accent4=INK,
+                   accent5=CONTEXT, accent6=RULE, hlink=ACCENT, folHlink=ACCENT)
     for role, color in palette.items():
         fill_color = xml(scheme, f"a:{role}")
         xml(fill_color, "a:srgbClr", val=color)
@@ -470,7 +346,7 @@ def write_pptx(output):
 
 def write_pdf(output):
     slide = VectorSlide()
-    draw_framework(slide, title=False)
+    draw_framework(slide)
     with TemporaryDirectory(prefix="vldb-framework-") as work:
         temp = Path(work)
         source = temp / "diagram.tex"
@@ -487,8 +363,8 @@ def main():
     root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path,
-                        default=root / "VLDB2027_Work1-main/paper/figures/figure2-fused-pruned.pptx")
-    parser.add_argument("--pdf-output", type=Path, help="write a cropped vector PDF via pdflatex")
+                        default=root / "paper/figures/figure2-fused-pruned.pptx")
+    parser.add_argument("--pdf-output", type=Path, help="write the matching vector PDF via pdflatex")
     args = parser.parse_args()
     write_pptx(args.output)
     print(args.output.resolve())
